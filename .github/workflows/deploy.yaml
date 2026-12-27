@@ -3,52 +3,67 @@ on:
   push:
     branches:
       - main
+
+# The web frontends fetch the build themselves: they look every few minutes for a new latest.json in the
+# release "web-build". Re-running an older run publishes that build again (rollback).
+permissions:
+  contents: read
+
+concurrency:
+  group: web-build
+
 jobs:
-  map-deploy:
+  build:
     if: github.repository_owner == 'freifunkMUC'
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [webfrontend03, webfrontend04, webfrontend05, webfrontend06]
-        node-version: [24.x]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Use Node.js ${{ matrix.node-version }}
+      - name: Use Node.js 24.x
         uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: 24.x
       - run: npm install
       - run: npm run build
-      - run: cp config.json build/
-      - name: rsync deployments
-        uses: burnett01/rsync-deployments@v9
+      - name: One tree per map, they differ only in config.json
+        run: |
+          mkdir site
+          for map in map.ffmuc.net map.ffdon.net map-parker.ffmuc.net; do cp -r build "site/$map"; done
+          cp config.json site/map.ffmuc.net/config.json
+          # device lists from config.json
+          jq --slurpfile geo geo-ffdon.json --slurpfile muc config.json '.geo = $geo[0] | . + ($muc[0] | {eol, deprecated, deprecation_enabled})' config-ffdon.json > site/map.ffdon.net/config.json
+          jq --slurpfile muc config.json '. + ($muc[0] | {eol, deprecated, deprecation_enabled})' config-parker.json > site/map-parker.ffmuc.net/config.json
+          tar --create --zstd --file build.tar.zst --directory site .
+      - uses: actions/upload-artifact@v7
         with:
-          switches: -avzr --delete --exclude .ssh
-          path: build/
-          remote_path: /srv/www/map.ffmuc.net/
-          remote_host: ${{ matrix.target }}.ext.ffmuc.net
-          remote_user: deploy-map
-          remote_key: ${{ secrets.DEPLOY_KEY }}
-      - name: config.json (ffdon; device lists from config.json)
-        run: jq --slurpfile geo geo-ffdon.json --slurpfile muc config.json '.geo = $geo[0] | . + ($muc[0] | {eol, deprecated, deprecation_enabled})' config-ffdon.json > build/config.json
-      - name: rsync deployments (ffdon)
-        uses: burnett01/rsync-deployments@v9
+          name: web-build
+          path: build.tar.zst
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # release assets
+    steps:
+      - uses: actions/download-artifact@v8
         with:
-          switches: -avzr --delete --exclude .ssh
-          path: build/
-          remote_path: /srv/www/map.ffdon.net/
-          remote_host: ${{ matrix.target }}.ext.ffmuc.net
-          remote_user: deploy-map
-          remote_key: ${{ secrets.DEPLOY_KEY }}
-      - name: config.json (parker; device lists from config.json)
-        run: jq --slurpfile muc config.json '. + ($muc[0] | {eol, deprecated, deprecation_enabled})' config-parker.json > build/config.json
-      - name: rsync deployments (parker)
-        uses: burnett01/rsync-deployments@v9
-        with:
-          switches: -avzr --delete --exclude .ssh
-          path: build/
-          remote_path: /srv/www/map-parker.ffmuc.net/
-          remote_host: ${{ matrix.target }}.ext.ffmuc.net
-          remote_user: deploy-map
-          remote_key: ${{ secrets.DEPLOY_KEY }}
+          name: web-build
+      - name: Publish the build in the release "web-build"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          asset="build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.zst"
+          mv build.tar.zst "$asset"
+          jq -n --arg asset "$asset" --arg sha256 "$(sha256sum "$asset" | cut -d' ' -f1)" --arg commit "$GITHUB_SHA" \
+            '{asset: $asset, sha256: $sha256, commit: $commit}' | tee latest.json
+          gh release view web-build > /dev/null 2>&1 ||
+            gh release create web-build --target "$GITHUB_SHA" --prerelease --latest=false --title "Web build" \
+              --notes "Builds of the main branch, fetched by the web servers. latest.json names the current one."
+          # The archive goes first, so that latest.json never names a missing file.
+          gh release upload web-build "$asset"
+          gh release upload web-build latest.json --clobber
+          gh release view web-build --json assets \
+            --jq '[.assets[] | select(.name | startswith("build-"))] | sort_by(.createdAt) | .[:-3][].name' |
+            xargs -r -I{} gh release delete-asset web-build {} --yes
